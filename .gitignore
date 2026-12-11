@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 .venv/
 data_generator/output/
+.pytest_cache/
