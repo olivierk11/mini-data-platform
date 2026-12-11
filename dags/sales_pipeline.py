@@ -3,6 +3,7 @@ Sales pipeline: MinIO (raw CSV) -> clean/transform -> PostgreSQL (analytics).
 
 Flow (every 5 minutes):
     create_tables            make sure the analytics tables exist
+    create_views             (re)create the reporting views used by Metabase
     detect_new_files         sensor: lists CSVs in MinIO that are not yet in etl_file_log
     process_file (mapped)    one task per new file: clean, transform, load, log
     data_quality_check       sanity checks on the loaded table
@@ -67,6 +68,12 @@ def sales_pipeline():
         task_id="create_tables",
         conn_id=POSTGRES_CONN_ID,
         sql="sql/create_tables.sql",
+    )
+
+    create_views = SQLExecuteQueryOperator(
+        task_id="create_views",
+        conn_id=POSTGRES_CONN_ID,
+        sql="sql/create_views.sql",
     )
 
     @task.sensor(poke_interval=30, timeout=240, mode="reschedule", soft_fail=True)
@@ -153,7 +160,7 @@ def sales_pipeline():
 
     new_files = detect_new_files()
     results = process_file.expand(object_name=new_files)
-    create_tables >> new_files
+    create_tables >> create_views >> new_files
     data_quality_check(results)
 
 
