@@ -1,0 +1,159 @@
+# CI/CD for the Mini Data Platform
+#
+#   CI  : lint (Python, Dockerfiles, Compose) + unit tests + build every image
+#   CD  : deploy the whole stack to the "test" environment (ephemeral, on the runner)
+#   Data flow validation: MinIO -> Airflow -> PostgreSQL -> Metabase API integration tests
+name: CI/CD
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------- CI
+  lint:
+    name: Lint (Python, Dockerfiles, Compose)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Lint Python code (flake8)
+        run: |
+          pip install flake8
+          flake8 dags data_generator tests
+
+      - name: Lint Dockerfiles (hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          recursive: true
+          failure-threshold: error
+
+      - name: Validate docker-compose.yml
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          echo "docker-compose.yml is valid"
+
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
+
+      - name: Install test dependencies
+        run: pip install -r tests/requirements.txt
+
+      - name: Run unit tests
+        run: pytest -v tests/unit
+
+  build:
+    name: Build image (${{ matrix.service }})
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: airflow
+            context: config/airflow
+          - service: data-generator
+            context: data_generator
+          - service: tests
+            context: tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build ${{ matrix.service }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: false
+          tags: mini-data-platform/${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  service-images:
+    name: Pull service images (Postgres, MinIO, Metabase)
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pull third-party images
+        run: |
+          cp .env.example .env
+          docker compose pull postgres minio metabase
+
+  # ---------------------------------------------------------------- CD + data flow validation
+  deploy-test:
+    name: Deploy to test environment & validate data flow
+    needs: [unit-tests, build, service-images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure test environment
+        run: cp .env.example .env
+
+      - name: Deploy containers
+        run: docker compose up -d --build
+
+      - name: Wait for services to be healthy
+        run: |
+          wait_for() {
+            for i in $(seq 1 60); do
+              if curl -fsS "$2" > /dev/null 2>&1; then echo "$1 is up"; return 0; fi
+              sleep 5
+            done
+            echo "$1 did not become healthy"; return 1
+          }
+          wait_for "MinIO"    http://localhost:9000/minio/health/live
+          wait_for "Airflow"  http://localhost:8081/health
+          wait_for "Metabase" http://localhost:3000/api/health
+          docker compose ps
+
+      - name: Smoke test - DAG loads without errors
+        run: |
+          docker compose exec -T airflow-scheduler python -c "
+          from airflow.models import DagBag
+          bag = DagBag(include_examples=False)
+          assert not bag.import_errors, bag.import_errors
+          assert 'sales_pipeline' in bag.dag_ids, bag.dag_ids
+          print('DAGs loaded:', bag.dag_ids)
+          "
+
+      - name: "Data flow validation: MinIO -> Airflow -> PostgreSQL -> Metabase"
+        run: docker compose run --rm tests pytest -v tests/integration
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Tear down test environment
+        if: always()
+        run: docker compose down -v
